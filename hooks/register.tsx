@@ -22,6 +22,8 @@ const AUTO_TIMEOUT_MS = 2000
 const START_TIMEOUT_MS = 8000
 const INBOX_EVERY_MS = 2000
 const HELD_READS_KEPT = 30
+// The longest request body $.http.fetch sends.
+const MAX_BODY_CHARS = 4 * 1024 * 1024
 
 const DESCRIPTION = `Show images to the user on their live image board: a Chrome tab that follows this session. The user cannot watch you work and does not want to read here: the board is for pictures, and you talk in chat.
 
@@ -48,7 +50,7 @@ const INPUT_SCHEMA = {
         },
         images: {
             type: 'array',
-            description: 'The images: PNG, JPG, GIF, WEBP or SVG files up to 4 MiB each, by absolute path (Windows and WSL paths both work), or { path, label } to label an option.',
+            description: 'The images: PNG, JPG, GIF, WEBP or SVG files, about 3 MB in all per call, by absolute path (Windows and WSL paths both work), or { path, label } to label an option.',
             items: {
                 anyOf: [
                     { type: 'string' },
@@ -201,6 +203,23 @@ function takeChanges(agentKey: string): Changes | undefined {
 
 let isTurnRunning = false
 let isDelivering = false
+
+function megabytes(base64Chars: number): string {
+    return `${(base64Chars * 3 / 4 / 1024 / 1024).toFixed(1)} MB`
+}
+
+/**
+ * Says the images are over what one call can send, with each image's size, so the model knows what to cut.
+ */
+function tooBigMessage(images: readonly Image[]): string {
+    const total = images.reduce((sum, image) => sum + image.base64.length, 0)
+
+    return [
+        `The images are too big to show in one call: ${megabytes(total)} in all, and one call carries about ${megabytes(MAX_BODY_CHARS)}.`,
+        'Show fewer images per call, or make them smaller.',
+        ...images.map(image => `- ${image.name}: ${megabytes(image.base64.length)}`),
+    ].join('\n')
+}
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
@@ -718,10 +737,16 @@ export const register: Register = on => {
                 session: await sessionFields($, env, sessionId),
             }
 
+            const json = JSON.stringify(body)
+
+            if (json.length > MAX_BODY_CHARS) {
+                return { deny: tooBigMessage(images) }
+            }
+
             const response = await $.http.fetch(sessionUrl(env, sessionId, '/events'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
+                body: json,
             })
 
             if (!response.ok) {

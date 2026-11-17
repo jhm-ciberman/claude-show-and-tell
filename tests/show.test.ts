@@ -16,7 +16,14 @@ const BOARD_URL = `http://localhost:7777/s/${SESSION}`
  */
 function fakeHost(
     on: On,
-    options: { isUp?: boolean; inbox?: string[]; isFollowed?: boolean; boardRoot?: string; wslMode?: 'nat' | 'mirrored' } = {},
+    options: {
+        isUp?: boolean
+        inbox?: string[]
+        isFollowed?: boolean
+        boardRoot?: string
+        wslMode?: 'nat' | 'mirrored'
+        imageBase64?: string
+    } = {},
 ) {
     const inbox = [...(options.inbox ?? [])]
     const prompts: string[] = []
@@ -53,7 +60,7 @@ function fakeHost(
     on('session.root', () => ({ value: 'C:\\repos\\demo' }))
     on('fs.exists', () => ({ value: false }))
     on('fs.list', () => ({ value: [] }))
-    on('fs.read', () => ({ value: { base64: PNG } }))
+    on('fs.read', () => ({ value: { base64: options.imageBase64 ?? PNG } }))
 
     on('process.run', ($, e) => {
         // A WSL session asks how its network reaches Windows: mirrored shares localhost, NAT goes through the gateway.
@@ -246,6 +253,23 @@ describe('show', () => {
         await $.tool.call({ tool: TOOL, title: 'First step', images: ['C:\shots\a.png'] })
 
         expect(host.posts('/events')[0]?.url).toBe(`http://172.17.144.1:7777/api/sessions/${SESSION}/events`)
+    })
+
+    test('refuses images too big to send in one call, with their sizes', async ($, on) => {
+        const host = fakeHost(on, { imageBase64: 'A'.repeat(4 * 1024 * 1024) })
+        await startSession($)
+
+        const answer = await $.tool.call({ tool: TOOL, title: 'Big', images: ['C:\\shots\\a.png', 'C:\\shots\\b.png'] })
+
+        expect(answer.deny).toBe(
+            [
+                'The images are too big to show in one call: 6.0 MB in all, and one call carries about 3.0 MB.',
+                'Show fewer images per call, or make them smaller.',
+                '- a.png: 3.0 MB',
+                '- b.png: 3.0 MB',
+            ].join('\n'),
+        )
+        expect(host.posts('/events')).toHaveLength(0)
     })
 
     test('refuses a call without a title or a readable image', async ($, on) => {
