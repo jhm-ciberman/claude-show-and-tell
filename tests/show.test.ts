@@ -22,7 +22,7 @@ function fakeHost(
         isFollowed?: boolean
         boardRoot?: string
         wslMode?: 'nat' | 'mirrored'
-        imageBase64?: string
+        boardSkips?: { index: number; reason: string }[]
     } = {},
 ) {
     const inbox = [...(options.inbox ?? [])]
@@ -60,7 +60,7 @@ function fakeHost(
     on('session.root', () => ({ value: 'C:\\repos\\demo' }))
     on('fs.exists', () => ({ value: false }))
     on('fs.list', () => ({ value: [] }))
-    on('fs.read', () => ({ value: { base64: options.imageBase64 ?? PNG } }))
+    on('fs.read', () => ({ value: { base64: PNG } }))
 
     on('process.run', ($, e) => {
         // A WSL session asks how its network reaches Windows: mirrored shares localhost, NAT goes through the gateway.
@@ -111,7 +111,15 @@ function fakeHost(
                 : { value: { status: 404, ok: false, headers: {}, text: '{}' } }
         }
 
-        return { value: { status: 201, ok: true, headers: {}, text: JSON.stringify({ session: session() }) } }
+        // The board reads each image by its path and says which ones it skipped.
+        const skipped = e.url.endsWith('/events') ? (options.boardSkips ?? []) : []
+        const sentCount = Array.isArray(body?.images) ? body.images.length : 0
+
+        if (skipped.length > 0 && skipped.length === sentCount) {
+            return { value: { status: 422, ok: false, headers: {}, text: JSON.stringify({ skipped }) } }
+        }
+
+        return { value: { status: 201, ok: true, headers: {}, text: JSON.stringify({ session: session(), skipped }) } }
     })
 
     return {
@@ -192,8 +200,8 @@ describe('show', () => {
             title: 'Which fence?',
             text: 'Both fit the palette.',
             images: [
-                { name: 'white.png', base64: PNG, label: 'White picket' },
-                { name: 'wood.png', base64: PNG },
+                { path: 'C:\\shots\\white.png', label: 'White picket' },
+                { path: 'C:\\shots\\wood.png' },
             ],
             session: { title: 'demo', cwd: 'C:\\repos\\demo', platform: 'windows' },
         })
@@ -255,21 +263,35 @@ describe('show', () => {
         expect(host.posts('/events')[0]?.url).toBe(`http://172.17.144.1:7777/api/sessions/${SESSION}/events`)
     })
 
-    test('refuses images too big to send in one call, with their sizes', async ($, on) => {
-        const host = fakeHost(on, { imageBase64: 'A'.repeat(4 * 1024 * 1024) })
+    test('sends WSL paths the way the board on Windows reads them', async ($, on) => {
+        const host = fakeHost(on, { wslMode: 'mirrored' })
         await startSession($)
 
-        const answer = await $.tool.call({ tool: TOOL, title: 'Big', images: ['C:\\shots\\a.png', 'C:\\shots\\b.png'] })
+        await $.tool.call({ tool: TOOL, title: 'Shots', images: ['/home/me/a.png', '/mnt/c/shots/b.png'] })
 
-        expect(answer.deny).toBe(
-            [
-                'The images are too big to show in one call: 6.0 MB in all, and one call carries about 3.0 MB.',
-                'Show fewer images per call, or make them smaller.',
-                '- a.png: 3.0 MB',
-                '- b.png: 3.0 MB',
-            ].join('\n'),
-        )
-        expect(host.posts('/events')).toHaveLength(0)
+        expect(host.posts('/events')[0]?.body?.images).toEqual([
+            { path: '\\\\wsl.localhost\\Ubuntu\\home\\me\\a.png' },
+            { path: 'C:\\shots\\b.png' },
+        ])
+    })
+
+    test('lists the images the board could not read, under the paths given', async ($, on) => {
+        fakeHost(on, { boardSkips: [{ index: 1, reason: 'too big: 80.0 MB, and the limit is 64.0 MB' }] })
+        await startSession($)
+
+        const answer = await $.tool.call({ tool: TOOL, title: 'Shots', images: ['C:\\shots\\a.png', 'C:\\shots\\huge.png'] })
+
+        expect(String(answer.result)).toContain('Shown 1 image(s) on the board.')
+        expect(String(answer.result)).toContain('- C:\\shots\\huge.png: too big: 80.0 MB, and the limit is 64.0 MB')
+    })
+
+    test('refuses a call when the board could read none of the images', async ($, on) => {
+        fakeHost(on, { boardSkips: [{ index: 0, reason: 'file not found' }] })
+        await startSession($)
+
+        const answer = await $.tool.call({ tool: TOOL, title: 'Gone', images: ['C:\\shots\\gone.png'] })
+
+        expect(answer.deny).toBe('None of the images could be read.\n- C:\\shots\\gone.png: file not found')
     })
 
     test('refuses a call without a title or a readable image', async ($, on) => {
@@ -476,7 +498,7 @@ describe('what Claude sees', () => {
         expect(seen[0]?.body).toMatchObject({
             auto: true,
             title: 'fence.png',
-            images: [{ name: 'fence.png', base64: PNG }],
+            images: [{ path: 'C:\\refs\\fence.png' }],
         })
     })
 

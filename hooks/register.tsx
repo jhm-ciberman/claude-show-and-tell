@@ -22,8 +22,6 @@ const AUTO_TIMEOUT_MS = 2000
 const START_TIMEOUT_MS = 8000
 const INBOX_EVERY_MS = 2000
 const HELD_READS_KEPT = 30
-// The longest request body $.http.fetch sends.
-const MAX_BODY_CHARS = 4 * 1024 * 1024
 
 const DESCRIPTION = `Show images to the user on their live image board: a Chrome tab that follows this session. The user cannot watch you work and does not want to read here: the board is for pictures, and you talk in chat.
 
@@ -50,7 +48,7 @@ const INPUT_SCHEMA = {
         },
         images: {
             type: 'array',
-            description: 'The images: PNG, JPG, GIF, WEBP or SVG files, about 3 MB in all per call, by absolute path (Windows and WSL paths both work), or { path, label } to label an option.',
+            description: 'The images: PNG, JPG, GIF, WEBP or SVG files up to 64 MB each, by absolute path (Windows and WSL paths both work), or { path, label } to label an option.',
             items: {
                 anyOf: [
                     { type: 'string' },
@@ -106,11 +104,10 @@ type ImageRequest = {
     label?: string
 }
 
-type Image = {
-    name: string
-    base64: string
-    label?: string
-}
+/**
+ * An image as the board takes it: a path it reads itself, or bytes read when the session read the file.
+ */
+type Image = { path: string; label?: string } | { name: string; base64: string }
 
 type Environment = {
     host: Host
@@ -137,6 +134,7 @@ type EventBody = {
 }
 
 type BoardResponse = {
+    skipped?: { index: number; reason: string }[]
     session?: {
         url: string
         unseenCount?: number
@@ -203,23 +201,6 @@ function takeChanges(agentKey: string): Changes | undefined {
 
 let isTurnRunning = false
 let isDelivering = false
-
-function megabytes(base64Chars: number): string {
-    return `${(base64Chars * 3 / 4 / 1024 / 1024).toFixed(1)} MB`
-}
-
-/**
- * Says the images are over what one call can send, with each image's size, so the model knows what to cut.
- */
-function tooBigMessage(images: readonly Image[]): string {
-    const total = images.reduce((sum, image) => sum + image.base64.length, 0)
-
-    return [
-        `The images are too big to show in one call: ${megabytes(total)} in all, and one call carries about ${megabytes(MAX_BODY_CHARS)}.`,
-        'Show fewer images per call, or make them smaller.',
-        ...images.map(image => `- ${image.name}: ${megabytes(image.base64.length)}`),
-    ].join('\n')
-}
 
 function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error)
@@ -489,17 +470,20 @@ async function postAuto($: EngineInterface, path: string, build: () => object | 
  * Sends an image the session read to the board, or holds it until the board follows the session.
  * Never throws.
  */
-async function postSeen($: EngineInterface, build: () => Promise<EventBody>): Promise<void> {
+async function postSeen($: EngineInterface, path: string, build: (image: Image) => Promise<EventBody>): Promise<void> {
     try {
         const sessionId = await $.session.id()
         const env = await getEnvironment($)
-        const body = await build()
 
         if (await isFollowed($, env, sessionId)) {
+            const body = await build({ path: boardPath(env, path) })
             await postAuto($, '/events', () => body, sessionId)
 
             return
         }
+
+        // A held read is sent later, when the file may have changed, so it keeps the bytes read now.
+        const body = await build({ name: baseName(path), base64: (await $.fs.read(path, { as: 'bytes' })).base64 })
 
         heldReads.set(sessionId, [...(heldReads.get(sessionId) ?? []), body].slice(-HELD_READS_KEPT))
     } catch {
@@ -592,27 +576,38 @@ function parseImageRequests(value: unknown): ImageRequest[] {
     })
 }
 
-async function readImages($: EngineInterface, env: Environment, requests: readonly ImageRequest[]) {
-    const images: Image[] = []
-    const skipped: string[] = []
+/**
+ * A path of the session's host as the board reads it.
+ */
+function boardPath(env: Environment, path: string): string {
+    return toWindowsPath(toLocalPath(path, env.host), env.host, env.distro)
+}
 
-    for (const request of requests) {
-        const local = toLocalPath(request.path, env.host)
+/**
+ * Splits the requested images into the ones to send the board and the ones that are not images at all.
+ */
+function splitImages(requests: readonly ImageRequest[]) {
+    const sent = requests.filter(request => imageType(request.path))
+    const skipped = requests
+        .filter(request => !imageType(request.path))
+        .map(request => `${request.path}: not a PNG, JPG, GIF, WEBP or SVG file`)
 
-        if (!imageType(local)) {
-            skipped.push(`${request.path}: not a PNG, JPG, GIF, WEBP or SVG file`)
-            continue
-        }
+    return { sent, skipped }
+}
 
-        try {
-            const { base64 } = await $.fs.read(local, { as: 'bytes' })
-            images.push({ name: baseName(local), base64, label: request.label })
-        } catch (error) {
-            skipped.push(`${request.path}: ${errorMessage(error)}`)
-        }
+/**
+ * The images the board could not read, under the paths the model gave.
+ */
+function boardSkipped(sent: readonly ImageRequest[], response: BoardResponse): string[] {
+    return (response.skipped ?? []).map(one => `${sent[one.index]?.path ?? 'An image'}: ${one.reason}`)
+}
+
+function parseResponse(text: string): BoardResponse {
+    try {
+        return JSON.parse(text) as BoardResponse
+    } catch {
+        return {}
     }
-
-    return { images, skipped }
 }
 
 function pick<T extends string>(value: unknown, allowed: readonly T[], fallback: T): T {
@@ -720,7 +715,8 @@ export const register: Register = on => {
         try {
             const env = await ensureServer($)
             const sessionId = await $.session.id()
-            const { images, skipped } = await readImages($, env, parseImageRequests(input.images))
+            const { sent, skipped } = splitImages(parseImageRequests(input.images))
+            const images: Image[] = sent.map(request => ({ path: boardPath(env, request.path), label: request.label }))
 
             if (images.length === 0) {
                 return { deny: ['None of the images could be read.', ...skipped].join('\n- ') }
@@ -737,17 +733,17 @@ export const register: Register = on => {
                 session: await sessionFields($, env, sessionId),
             }
 
-            const json = JSON.stringify(body)
-
-            if (json.length > MAX_BODY_CHARS) {
-                return { deny: tooBigMessage(images) }
-            }
-
             const response = await $.http.fetch(sessionUrl(env, sessionId, '/events'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: json,
+                body: JSON.stringify(body),
             })
+            const answer = parseResponse(response.text)
+            skipped.push(...boardSkipped(sent, answer))
+
+            if (response.status === 422) {
+                return { deny: ['None of the images could be read.', ...skipped].join('\n- ') }
+            }
 
             if (!response.ok) {
                 return { deny: `The board refused the images (${response.status}): ${response.text}` }
@@ -756,8 +752,8 @@ export const register: Register = on => {
             activity.set(sessionId, true)
             await remember($, response.text)
             await sendHeldReads($, sessionId)
-            const { session } = JSON.parse(response.text) as BoardResponse
-            const lines = [`Shown ${images.length} image(s) on the board.`]
+            const { session } = answer
+            const lines = [`Shown ${images.length - (answer.skipped?.length ?? 0)} image(s) on the board.`]
 
             if (skipped.length > 0) {
                 lines.push('Skipped:', ...skipped.map(line => `- ${line}`))
@@ -819,12 +815,12 @@ export const register: Register = on => {
 
         const changes = takeChanges(e.agentId ?? '')
 
-        // A file over the read limit throws inside postSeen and is left off the board.
-        await postSeen($, async () => ({
+        // A held read over the read limit throws inside postSeen and is left off the board.
+        await postSeen($, e.file_path, async image => ({
             kind: 'seen',
             title: baseName(e.file_path),
             agent: await agentLabel($, e.agentId),
-            images: [{ name: baseName(e.file_path), base64: (await $.fs.read(e.file_path, { as: 'bytes' })).base64 }],
+            images: [image],
             changes,
             at: await $.clock.now(),
         }))

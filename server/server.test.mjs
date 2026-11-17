@@ -30,7 +30,7 @@ function freePort() {
  * Starts a board on a free port over a fresh data folder, holding one session that already opened its page, so no
  * test opens Chrome. `events` are written to the session before the board starts.
  */
-async function startBoard({ events = [], imageFiles = [] } = {}) {
+async function startBoard({ events = [], imageFiles = [], maxImageBytes } = {}) {
     const dataDir = await mkdtemp(join(tmpdir(), 'show-and-tell-test-'));
     const sessionDir = join(dataDir, 'sessions', SESSION);
     const now = Date.now();
@@ -46,7 +46,12 @@ async function startBoard({ events = [], imageFiles = [] } = {}) {
 
     const port = await freePort();
     const child = spawn(process.execPath, [SERVER], {
-        env: { ...process.env, SHOW_AND_TELL_PORT: String(port), SHOW_AND_TELL_DATA_DIR: dataDir },
+        env: {
+            ...process.env,
+            SHOW_AND_TELL_PORT: String(port),
+            SHOW_AND_TELL_DATA_DIR: dataDir,
+            ...(maxImageBytes ? { SHOW_AND_TELL_MAX_IMAGE_BYTES: String(maxImageBytes) } : {}),
+        },
         stdio: 'ignore',
     });
     const board = { process: child, dataDir, sessionDir, url: `http://127.0.0.1:${port}` };
@@ -124,6 +129,60 @@ test('stores an image read and then shown once', async () => {
 
     assert.equal((await events(board)).length, 2);
     assert.equal((await readdir(join(board.sessionDir, 'images'))).length, 1);
+});
+
+test('reads an image from its path, and stores it once with the same image sent as bytes', async () => {
+    const board = await startBoard();
+    const path = join(board.dataDir, 'sofa.png');
+    await writeFile(path, 'sofa');
+
+    const added = await post(board, '/events', { kind: 'progress', title: 'Sofa', images: [{ path, label: 'Red' }] });
+    await post(board, '/events', read('sofa'));
+
+    assert.deepEqual(added.skipped, []);
+    const [shown] = await events(board);
+    assert.equal(shown.images[0].name, 'sofa.png');
+    assert.equal(shown.images[0].label, 'Red');
+    const files = await readdir(join(board.sessionDir, 'images'));
+    assert.equal(files.length, 1);
+    assert.equal(await readFile(join(board.sessionDir, 'images', files[0]), 'utf8'), 'sofa');
+});
+
+test('skips the images it cannot read, and says why', async () => {
+    const board = await startBoard({ maxImageBytes: 8 });
+    const small = join(board.dataDir, 'small.png');
+    const big = join(board.dataDir, 'big.png');
+    const notes = join(board.dataDir, 'notes.txt');
+    await writeFile(small, 'small');
+    await writeFile(big, 'far too big');
+    await writeFile(notes, 'notes');
+
+    const added = await post(board, '/events', {
+        kind: 'progress',
+        title: 'Mixed',
+        images: [{ path: small }, { path: big }, { path: join(board.dataDir, 'gone.png') }, { path: notes }],
+    });
+
+    assert.deepEqual(added.skipped, [
+        { index: 1, reason: 'too big: 11 bytes, and the limit is 8 bytes' },
+        { index: 2, reason: 'file not found' },
+        { index: 3, reason: 'not a PNG, JPG, GIF, WEBP or SVG file' },
+    ]);
+    assert.equal((await events(board))[0].images.length, 1);
+});
+
+test('adds no report when none of the images can be read', async () => {
+    const board = await startBoard();
+
+    const response = await fetch(`${board.url}/api/sessions/${SESSION}/events`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ kind: 'progress', title: 'Gone', images: [{ path: join(board.dataDir, 'gone.png') }] }),
+    });
+
+    assert.equal(response.status, 422);
+    assert.deepEqual((await response.json()).skipped, [{ index: 0, reason: 'file not found' }]);
+    assert.equal((await events(board)).length, 0);
 });
 
 test('groups reads into looks split by what the agent changed in between', async () => {

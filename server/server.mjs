@@ -4,7 +4,7 @@ import { createReadStream, watch } from 'node:fs';
 import { appendFile, mkdir, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { homedir, networkInterfaces } from 'node:os';
-import { dirname, extname, join } from 'node:path';
+import { basename, dirname, extname, join } from 'node:path';
 
 const PORT = Number(process.env.SHOW_AND_TELL_PORT ?? 7777);
 const DATA_DIR = process.env.SHOW_AND_TELL_DATA_DIR ?? join(homedir(), '.claude', 'show-and-tell');
@@ -12,6 +12,7 @@ const PUBLIC_DIR = join(import.meta.dirname, 'public');
 // The plugin folder this server runs from; the mod replaces a server that runs from another one.
 const PLUGIN_ROOT = dirname(import.meta.dirname);
 const MAX_BODY_BYTES = 64 * 1024 * 1024;
+const MAX_IMAGE_BYTES = Number(process.env.SHOW_AND_TELL_MAX_IMAGE_BYTES ?? 64 * 1024 * 1024);
 const TITLE_REFRESH_MS = 15_000;
 const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -333,6 +334,72 @@ function hashImage(base64) {
     return createHash('sha1').update(base64).digest('hex');
 }
 
+function formatSize(bytes) {
+    return bytes < 1024 * 1024 ? `${bytes} bytes` : `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+/**
+ * Reads one image a session sent: from its path on this machine, or from the bytes sent with it.
+ */
+async function loadImage(image) {
+    const isPath = typeof image?.path === 'string';
+    const name = isPath ? basename(image.path) : String(image?.name ?? '');
+    const extension = extname(name).toLowerCase();
+
+    if (!IMAGE_TYPES[extension]) {
+        return { reason: 'not a PNG, JPG, GIF, WEBP or SVG file' };
+    }
+
+    let bytes;
+
+    if (isPath) {
+        const size = await stat(image.path).then(info => (info.isFile() ? info.size : null), () => null);
+
+        if (size === null) {
+            return { reason: 'file not found' };
+        }
+
+        if (size > MAX_IMAGE_BYTES) {
+            return { reason: `too big: ${formatSize(size)}, and the limit is ${formatSize(MAX_IMAGE_BYTES)}` };
+        }
+
+        bytes = await readFile(image.path).catch(() => null);
+
+        if (bytes === null) {
+            return { reason: 'the file could not be read' };
+        }
+    } else if (typeof image?.base64 === 'string') {
+        bytes = Buffer.from(image.base64, 'base64');
+    } else {
+        return { reason: 'no path and no bytes' };
+    }
+
+    const label = typeof image.label === 'string' && image.label ? image.label : null;
+
+    // Hashed as base64 so an image keeps the name it had when sessions sent bytes alone.
+    return { image: { name, label, extension, bytes, hash: hashImage(bytes.toString('base64')) } };
+}
+
+/**
+ * Reads the images a session sent, keeping the ones that loaded and saying why each other one did not.
+ */
+async function loadImages(images) {
+    const loaded = [];
+    const skipped = [];
+
+    for (const [index, image] of (Array.isArray(images) ? images : []).entries()) {
+        const result = await loadImage(image);
+
+        if (result.image) {
+            loaded.push(result.image);
+        } else {
+            skipped.push({ index, reason: result.reason });
+        }
+    }
+
+    return { loaded, skipped };
+}
+
 /**
  * When the event happened: the time the session gives for something it did by itself, unless it is ahead of now.
  */
@@ -366,9 +433,9 @@ function placeInLook(session, agent, body) {
 /**
  * Counts a read of an image the same agent already read, by content, instead of storing it again.
  */
-async function countRereading(session, body, place) {
+async function countRereading(session, body, images, place) {
     const agent = body.agent ? String(body.agent) : null;
-    const hash = typeof body.images?.[0]?.base64 === 'string' ? hashImage(body.images[0].base64) : null;
+    const hash = images[0]?.hash ?? null;
     const index = session.events.findIndex(event =>
         event.kind === 'seen' && event.agent === agent && event.images[0]?.hash === hash,
     );
@@ -400,16 +467,9 @@ async function storeImages(session, images) {
     const stored = [];
 
     for (const image of images) {
-        const extension = extname(image.name ?? '').toLowerCase();
-
-        if (!IMAGE_TYPES[extension] || typeof image.base64 !== 'string') {
-            continue;
-        }
-
         // Files are named by their content, so an image read and then shown is stored once.
-        const hash = hashImage(image.base64);
-        const file = `${hash}${extension}`;
-        await writeFile(join(dir, file), Buffer.from(image.base64, 'base64'), { flag: 'wx' }).catch(error => {
+        const file = `${image.hash}${image.extension}`;
+        await writeFile(join(dir, file), image.bytes, { flag: 'wx' }).catch(error => {
             if (error.code !== 'EEXIST') {
                 throw error;
             }
@@ -417,8 +477,8 @@ async function storeImages(session, images) {
         stored.push({
             url: `/images/${session.id}/${file}`,
             name: image.name,
-            label: typeof image.label === 'string' && image.label ? image.label : null,
-            hash,
+            label: image.label,
+            hash: image.hash,
         });
     }
 
@@ -452,8 +512,19 @@ async function createSession(id, fields) {
     return session;
 }
 
+/**
+ * Adds a report or a read to the session, with the images that could be read. Resolves with `skipped`, the images
+ * left out and why, and with no `event` when images were sent but none could be read; resolves with null when the
+ * session reported something by itself before it showed anything.
+ */
 async function addEvent(id, body) {
     const isAuto = body.auto === true;
+    const { loaded, skipped } = await loadImages(body.images);
+
+    if (skipped.length > 0 && loaded.length === 0) {
+        return { skipped };
+    }
+
     const session = sessions.get(id) ?? (isAuto ? null : await createSession(id, body.session));
 
     if (!session) {
@@ -467,10 +538,10 @@ async function addEvent(id, body) {
     const kind = KINDS.has(body.kind) ? body.kind : 'progress';
     const agent = body.agent ? String(body.agent) : null;
     const place = kind === 'seen' ? placeInLook(session, agent, body) : null;
-    const reread = place ? await countRereading(session, body, place) : null;
+    const reread = place ? await countRereading(session, body, loaded, place) : null;
 
     if (reread) {
-        return reread;
+        return { ...reread, skipped };
     }
 
     const event = {
@@ -480,7 +551,7 @@ async function addEvent(id, body) {
         title: String(body.title ?? ''),
         text: String(body.text ?? ''),
         agent,
-        images: await storeImages(session, Array.isArray(body.images) ? body.images : []),
+        images: await storeImages(session, loaded),
         readCount: 1,
         layout: LAYOUTS.has(body.layout) ? body.layout : 'grid',
         isMultiSelect: body.isMultiSelect === true,
@@ -513,7 +584,7 @@ async function addEvent(id, body) {
         await trimLookedAt(session);
     }
 
-    return { session, event };
+    return { session, event, skipped };
 }
 
 /**
@@ -1100,7 +1171,13 @@ async function handle(request, response) {
             return;
         }
 
-        sendJson(response, 201, { eventId: added.event.id, session: summary(added.session) });
+        if (!added.event) {
+            sendJson(response, 422, { error: 'None of the images could be read', skipped: added.skipped });
+
+            return;
+        }
+
+        sendJson(response, 201, { eventId: added.event.id, session: summary(added.session), skipped: added.skipped });
 
         return;
     }
