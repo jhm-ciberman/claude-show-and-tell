@@ -40,7 +40,7 @@ Then run `/reload-plugins` in any open session.
 
 Once a session shows something, a line above the prompt links to its board and counts the reports you have not seen yet and the questions waiting for you (ctrl+click the link). `/show-and-tell` opens the board at any time. The board's browser tab shows the same count, for every session, in its title.
 
-The server runs at `http://localhost:7777` and is shared by every session on the machine. On Windows, sessions inside WSL use the server on the Windows side: they reach it through the WSL virtual network, and paths are converted both ways.
+The server runs at `http://localhost:7777` and is shared by every session on the machine. On Windows, sessions inside WSL use the server on the Windows side: they reach it on localhost with mirrored networking, or through the WSL virtual network otherwise, and paths are converted both ways.
 
 ## Requirements
 

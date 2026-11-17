@@ -219,6 +219,13 @@ async function detectEnvironment($: EngineInterface): Promise<Environment> {
     const distro = await $.env.get('WSL_DISTRO_NAME')
 
     if (distro) {
+        // Mirrored networking shares localhost with Windows, and its default gateway is the real router.
+        const { stdout: mode } = await $.process.run(['wslinfo', '--networking-mode']).catch(() => ({ stdout: '' }))
+
+        if (mode.trim() === 'mirrored') {
+            return { host: 'wsl', distro, baseUrl: `http://127.0.0.1:${PORT}` }
+        }
+
         const { stdout } = await $.process.run(['ip', 'route', 'show', 'default'])
 
         return { host: 'wsl', distro, baseUrl: `http://${parseGateway(stdout) ?? '127.0.0.1'}:${PORT}` }
@@ -595,6 +602,7 @@ function pick<T extends string>(value: unknown, allowed: readonly T[], fallback:
 
 export const register: Register = on => {
     on('session.start', async ($, e, next) => {
+        environment = undefined
         await $.tool.register({
             name: 'show',
             description: DESCRIPTION,

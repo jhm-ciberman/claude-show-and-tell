@@ -14,7 +14,10 @@ const BOARD_URL = `http://localhost:7777/s/${SESSION}`
  * Stands in for the host: a board that is up (or not), a session in C:\repos\demo, image files that read as PNG,
  * and a Read tool that always succeeds.
  */
-function fakeHost(on: On, options: { isUp?: boolean; inbox?: string[]; isFollowed?: boolean; boardRoot?: string } = {}) {
+function fakeHost(
+    on: On,
+    options: { isUp?: boolean; inbox?: string[]; isFollowed?: boolean; boardRoot?: string; wslMode?: 'nat' | 'mirrored' } = {},
+) {
     const inbox = [...(options.inbox ?? [])]
     const prompts: string[] = []
     const requests: Request[] = []
@@ -30,7 +33,7 @@ function fakeHost(on: On, options: { isUp?: boolean; inbox?: string[]; isFollowe
         inReviewTitles: ['Login page', 'Header options'],
     })
 
-    mock.env(on, { USERPROFILE: 'C:\\Users\\me' })
+    mock.env(on, options.wslMode ? { HOME: '/home/me', WSL_DISTRO_NAME: 'Ubuntu' } : { USERPROFILE: 'C:\\Users\\me' })
     const clock = mock.clock(on)
 
     on('session.start', ($, e) => ({ cwd: e.cwd }))
@@ -53,6 +56,16 @@ function fakeHost(on: On, options: { isUp?: boolean; inbox?: string[]; isFollowe
     on('fs.read', () => ({ value: { base64: PNG } }))
 
     on('process.run', ($, e) => {
+        // A WSL session asks how its network reaches Windows: mirrored shares localhost, NAT goes through the gateway.
+        const probes: Record<string, string> = {
+            wslinfo: `${options.wslMode}\n`,
+            ip: 'default via 172.17.144.1 dev eth0 proto kernel\n',
+        }
+
+        if (e.argv[0] in probes) {
+            return { value: { exitCode: 0, stdout: probes[e.argv[0]], stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+        }
+
         commands.push(e.argv)
         isUp = true
         // A board reports the plugin folder it was started from.
@@ -215,6 +228,24 @@ describe('show', () => {
 
         expect(host.requests.some(one => one.url.endsWith('/shutdown'))).toBe(false)
         expect(host.commands).toHaveLength(1)
+    })
+
+    test('reaches the board on localhost from WSL in mirrored networking', async ($, on) => {
+        const host = fakeHost(on, { wslMode: 'mirrored' })
+        await startSession($)
+
+        await $.tool.call({ tool: TOOL, title: 'First step', images: ['C:\shots\a.png'] })
+
+        expect(host.posts('/events')[0]?.url).toBe(`http://127.0.0.1:7777/api/sessions/${SESSION}/events`)
+    })
+
+    test('reaches the board through the gateway from WSL in NAT networking', async ($, on) => {
+        const host = fakeHost(on, { wslMode: 'nat' })
+        await startSession($)
+
+        await $.tool.call({ tool: TOOL, title: 'First step', images: ['C:\shots\a.png'] })
+
+        expect(host.posts('/events')[0]?.url).toBe(`http://172.17.144.1:7777/api/sessions/${SESSION}/events`)
     })
 
     test('refuses a call without a title or a readable image', async ($, on) => {
