@@ -523,6 +523,94 @@ describe('what Claude sees', () => {
     })
 })
 
+describe('what MCP tools answer', () => {
+    const shot = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: PNG } }
+    const words = { type: 'text', text: 'captured 00_live.png' }
+
+    /**
+     * An MCP tool of another server that always answers with these blocks.
+     */
+    function answering(on: On, tool: string, result: unknown, isError?: true) {
+        on('tool.call', { tool }, () => (isError ? { result, isError } : { result }))
+    }
+
+    const seen = (host: ReturnType<typeof fakeHost>) => host.posts('/events').filter(one => one.body?.kind === 'seen')
+
+    test('sends an image under the name of the tool', async ($, on) => {
+        const host = fakeHost(on)
+        answering(on, 'mcp__game__run_code', [words, shot])
+        await startSession($)
+        await $.tool.call({ tool: TOOL, title: 'Start', images: ['C:\\shots\\a.png'] })
+
+        await $.tool.call({ tool: 'mcp__game__run_code' })
+
+        expect(seen(host).map(one => one.body)).toMatchObject([
+            { auto: true, title: 'game: run_code', agent: null, images: [{ name: 'run_code-2.png', base64: PNG }] },
+        ])
+    })
+
+    test('keeps the images of one call in one report', async ($, on) => {
+        const host = fakeHost(on)
+        const photo = { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: PNG } }
+        const bitmap = { type: 'image', source: { type: 'base64', media_type: 'image/bmp', data: PNG } }
+        answering(on, 'mcp__game__run_code', [shot, bitmap, photo])
+        await startSession($)
+        await $.tool.call({ tool: TOOL, title: 'Start', images: ['C:\\shots\\a.png'] })
+
+        await $.tool.call({ tool: 'mcp__game__run_code' })
+
+        expect(seen(host)).toHaveLength(1)
+        expect(seen(host)[0]?.body?.images).toEqual([
+            { name: 'run_code-1.png', base64: PNG },
+            { name: 'run_code-3.jpeg', base64: PNG },
+        ])
+    })
+
+    test('waits until the session shows something', async ($, on) => {
+        const host = fakeHost(on)
+        answering(on, 'mcp__game__run_code', [shot])
+        await startSession($)
+
+        await $.tool.call({ tool: 'mcp__game__run_code' })
+
+        expect(host.posts('/events')).toHaveLength(0)
+
+        await $.tool.call({ tool: TOOL, title: 'Start', images: ['C:\\shots\\a.png'] })
+
+        expect(seen(host)).toHaveLength(1)
+    })
+
+    test('leaves out text, errors and the tools of this plugin', async ($, on) => {
+        const host = fakeHost(on)
+        answering(on, 'mcp__game__list', [words])
+        answering(on, 'mcp__game__crash', [shot], true)
+        answering(on, 'mcp__show-and-tell__close_questions', [shot])
+        await startSession($)
+        await $.tool.call({ tool: TOOL, title: 'Start', images: ['C:\\shots\\a.png'] })
+
+        await $.tool.call({ tool: 'mcp__game__list' })
+        await $.tool.call({ tool: 'mcp__game__crash' })
+        await $.tool.call({ tool: 'mcp__show-and-tell__close_questions' })
+
+        expect(seen(host)).toHaveLength(0)
+    })
+
+    test('counts as a look, and as a change only when it brings no image', async ($, on) => {
+        const host = fakeHost(on)
+        answering(on, 'mcp__game__run_code', [shot])
+        answering(on, 'mcp__game__list', [words])
+        await startSession($)
+        await $.tool.call({ tool: TOOL, title: 'Start', images: ['C:\\shots\\a.png'] })
+
+        await $.tool.call({ tool: 'Read', file_path: 'C:\\refs\\a.png' })
+        await $.tool.call({ tool: 'mcp__game__run_code' })
+        await $.tool.call({ tool: 'mcp__game__list' })
+        await $.tool.call({ tool: 'mcp__game__run_code' })
+
+        expect(seen(host).map(one => one.body?.changes)).toEqual([undefined, undefined, { edits: 0, commands: 0, other: 1 }])
+    })
+})
+
 describe('paths', () => {
     test('spell Windows and WSL paths for each host', () => {
         expect(toLocalPath('C:\\repos\\a.png', 'wsl')).toBe('/mnt/c/repos/a.png')

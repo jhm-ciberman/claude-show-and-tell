@@ -5,7 +5,7 @@ A Claude Code mod that puts a live image board in a Chrome tab next to your term
 The board shows three things:
 
 - **What Claude made**: screenshots, renders and generated images, in a masonry grid. Wide images get more room.
-- **What Claude looked at**: every image Claude opens, including its subagents, in a side column with a counter. Use it to check that Claude really looked at everything you asked it to. The images are grouped into looks: a new look starts when Claude changed something (edited files, ran commands) since its last read, and the line between two looks says what it did.
+- **What Claude looked at**: every image Claude opens or gets back from an MCP tool, including its subagents, in a side column with a counter. Use it to check that Claude really looked at everything you asked it to. The images are grouped into looks: a new look starts when Claude changed something (edited files, ran commands) since its last image, and the line between two looks says what it did.
 - **Options to pick from**: a question with one labeled image per option (A, B, C...), like Claude Code's own questions. Pick one or more, write something else, add notes, and send. Answering in the terminal works too.
 
 There is no text to read on the board. Claude talks in the terminal, the board is for pictures.
@@ -34,7 +34,7 @@ Then run `/reload-plugins` in any open session.
 
 - The mod gives Claude a `show` tool: a title and some images, with an optional description and layout, or a question for you to answer.
 - The first time a session shows something, the mod starts the board server if it is not running and opens the session's page in Chrome. Sessions that never show anything never open a tab.
-- From then on, the session also sends what it does on its own: each image it reads, whether it is working or waiting for you, and when it ends. The images it read before the board opened come too, up to the newest 30.
+- From then on, the session also sends what it does on its own: each image it reads, the images MCP tools answer with (one report per call), whether it is working or waiting for you, and when it ends. The images from before the board opened come too, from the newest 30 reads and tool calls.
 - A question stays on top until you answer it on the board or dismiss it. When you answer in the terminal instead, Claude closes it with its `close_questions` tool. Click **Notify me** in the top bar to also get a desktop notification when Claude asks while you are in another window.
 - Each call to `show` is one report, and the board keeps its images together as one card. A report picks its layout: a plain grid, a side-by-side comparison, a packed collage, a before-and-after slider, or numbered variations.
 

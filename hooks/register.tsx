@@ -16,6 +16,7 @@ import {
 const PORT = 7777
 const TOOL = 'mcp__show-and-tell__show'
 const CLOSE_TOOL = 'mcp__show-and-tell__close_questions'
+const OWN_TOOLS = 'mcp__show-and-tell__'
 const LAYOUTS = ['grid', 'compare', 'collage', 'before-after', 'variations'] as const
 const PROBE_TIMEOUT_MS = 1000
 const AUTO_TIMEOUT_MS = 2000
@@ -36,7 +37,7 @@ Each call answers with the board's state. Reports the user has not seen yet mean
 The user can answer a question, comment on an image or write to you from the board. Their words reach you as a message, during your turn or as their next prompt. A question stays open on the board until it is answered there: when the user answers it in chat instead, close it with close_questions.
 
 Keep the title short. Add a description only when it tells something the picture cannot: the board shows its first line on the card, and the viewer shows it whole.
-The images you open with Read appear on the board by themselves: do not show them again.
+The images you open with Read, and the images other MCP tools answer with, appear on the board by themselves: do not show them again.
 The first call opens the board in Chrome.`
 
 const INPUT_SCHEMA = {
@@ -116,6 +117,14 @@ type Environment = {
 }
 
 /**
+ * One block of what an MCP tool answered, as the model reads it.
+ */
+type ResultBlock = {
+    type?: string
+    source?: { type?: string; media_type?: string; data?: string }
+}
+
+/**
  * What an agent did between two of its image reads.
  */
 type Changes = {
@@ -166,7 +175,7 @@ let environment: Promise<Environment> | undefined
 // Whether each session has shown something on the board; its own events wait until it has.
 const activity = new Map<string, boolean>()
 
-// The images each session read before the board followed it, oldest first, sent once it does.
+// The images each session saw before the board followed it, oldest first, sent once it does.
 const heldReads = new Map<string, EventBody[]>()
 
 const transcripts = new Map<string, string | null>()
@@ -467,23 +476,35 @@ async function postAuto($: EngineInterface, path: string, build: () => object | 
 }
 
 /**
- * Sends an image the session read to the board, or holds it until the board follows the session.
+ * Sends the images an agent saw in one tool call to the board, or holds them until the board follows the session.
  * Never throws.
  */
-async function postSeen($: EngineInterface, path: string, build: (image: Image) => Promise<EventBody>): Promise<void> {
+async function postSeen(
+    $: EngineInterface,
+    title: string,
+    agentId: string | undefined,
+    load: (env: Environment, isHeld: boolean) => Image[] | Promise<Image[]>,
+): Promise<void> {
+    const changes = takeChanges(agentId ?? '')
+
     try {
         const sessionId = await $.session.id()
         const env = await getEnvironment($)
+        const isHeld = !(await isFollowed($, env, sessionId))
+        const body: EventBody = {
+            kind: 'seen',
+            title,
+            agent: await agentLabel($, agentId),
+            images: await load(env, isHeld),
+            changes,
+            at: await $.clock.now(),
+        }
 
-        if (await isFollowed($, env, sessionId)) {
-            const body = await build({ path: boardPath(env, path) })
+        if (!isHeld) {
             await postAuto($, '/events', () => body, sessionId)
 
             return
         }
-
-        // A held read is sent later, when the file may have changed, so it keeps the bytes read now.
-        const body = await build({ name: baseName(path), base64: (await $.fs.read(path, { as: 'bytes' })).base64 })
 
         heldReads.set(sessionId, [...(heldReads.get(sessionId) ?? []), body].slice(-HELD_READS_KEPT))
     } catch {
@@ -600,6 +621,33 @@ function splitImages(requests: readonly ImageRequest[]) {
  */
 function boardSkipped(sent: readonly ImageRequest[], response: BoardResponse): string[] {
     return (response.skipped ?? []).map(one => `${sent[one.index]?.path ?? 'An image'}: ${one.reason}`)
+}
+
+/**
+ * The images in what an MCP tool answered, of the types the board takes. None for this plugin's own tools.
+ */
+function mcpImages(tool: string, result: unknown): Image[] {
+    if (!tool.startsWith('mcp__') || tool.startsWith(OWN_TOOLS) || !Array.isArray(result)) {
+        return []
+    }
+
+    const toolName = tool.split('__').slice(2).join('__')
+
+    return (result as ResultBlock[]).flatMap((block, index): Image[] => {
+        const { media_type: mediaType, data } = (block?.type === 'image' && block.source) || {}
+        const name = `${toolName}-${index + 1}.${mediaType?.split('/')[1]}`
+
+        return data && imageType(name) ? [{ name, base64: data }] : []
+    })
+}
+
+/**
+ * An MCP tool's name as a title, such as "game: run_code".
+ */
+function toolTitle(tool: string): string {
+    const [, server, ...name] = tool.split('__')
+
+    return `${server}: ${name.join('__')}`
 }
 
 function parseResponse(text: string): BoardResponse {
@@ -813,26 +861,31 @@ export const register: Register = on => {
             return ran
         }
 
-        const changes = takeChanges(e.agentId ?? '')
-
-        // A held read over the read limit throws inside postSeen and is left off the board.
-        await postSeen($, e.file_path, async image => ({
-            kind: 'seen',
-            title: baseName(e.file_path),
-            agent: await agentLabel($, e.agentId),
-            images: [image],
-            changes,
-            at: await $.clock.now(),
-        }))
+        // A held read is sent later, when the file may have changed, so it keeps the bytes read now. One over the
+        // read limit throws inside postSeen and is left off the board.
+        await postSeen($, baseName(e.file_path), e.agentId, async (env, isHeld) => [
+            isHeld
+                ? { name: baseName(e.file_path), base64: (await $.fs.read(e.file_path, { as: 'bytes' })).base64 }
+                : { path: boardPath(env, e.file_path) },
+        ])
 
         return ran
     })
 
-    // Anything an agent does besides looking splits its image reads into separate looks on the board.
+    // An MCP tool that answers with images is a look, like a read. Anything else an agent does besides looking splits
+    // its looks apart on the board.
     on('tool.call', async ($, e, next) => {
         const ran = await next(e)
 
-        if (ran.deny === undefined && !ran.isError && !LOOKING_TOOLS.has(e.tool)) {
+        if (ran.deny !== undefined || ran.isError) {
+            return ran
+        }
+
+        const images = mcpImages(e.tool, ran.result)
+
+        if (images.length > 0) {
+            await postSeen($, toolTitle(e.tool), e.agentId, () => images)
+        } else if (!LOOKING_TOOLS.has(e.tool)) {
             noteChange(e.agentId ?? '', e.tool)
         }
 
