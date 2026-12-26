@@ -435,12 +435,12 @@ function placeInLook(session, agent, body) {
  */
 async function countRereading(session, body, images, place) {
     const agent = body.agent ? String(body.agent) : null;
-    const hash = images[0]?.hash ?? null;
     const index = session.events.findIndex(event =>
-        event.kind === 'seen' && event.agent === agent && event.images[0]?.hash === hash,
+        event.kind === 'seen' && event.agent === agent && event.images.length === images.length
+        && event.images.every((image, position) => image.hash === images[position].hash),
     );
 
-    if (hash === null || index === -1) {
+    if (images.length === 0 || index === -1) {
         return null;
     }
 

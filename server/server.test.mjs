@@ -205,6 +205,17 @@ test('groups reads into looks split by what the agent changed in between', async
     assert.equal(looks.d.look, 2, 'no change keeps the look');
 });
 
+test('counts a read again only when all its images are the same', async () => {
+    const board = await startBoard();
+    const pair = names => ({ kind: 'seen', auto: false, title: names.join(), images: names.map(image) });
+
+    await post(board, '/events', pair(['a', 'b']));
+    await post(board, '/events', pair(['a', 'c']));
+    await post(board, '/events', pair(['a', 'b']));
+
+    assert.deepEqual((await events(board)).map(event => [event.title, event.readCount]), [['a,c', 1], ['a,b', 2]]);
+});
+
 test('keeps the time a session says it read an image, but never a time ahead of now', async () => {
     const board = await startBoard();
     const earlier = Date.now() - 60_000;
