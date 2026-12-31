@@ -303,9 +303,14 @@ async function waitForBoard($: EngineInterface, env: Environment, isUp: boolean)
 }
 
 async function startServer($: EngineInterface, env: Environment): Promise<void> {
+    // The board outlives the session and passes its folder on, and Windows cannot delete a folder in use.
+    const cwd = env.host === 'wsl' ? '/mnt/c'
+        : env.host === 'windows' ? await $.env.get('USERPROFILE')
+        : await $.env.get('HOME')
+
     if (env.host === 'posix') {
         const script = `${$.plugin.root}/server/server.mjs`
-        await $.process.run(['sh', '-c', 'nohup node "$0" >/dev/null 2>&1 &', script])
+        await $.process.run(['sh', '-c', 'nohup node "$0" >/dev/null 2>&1 &', script], { cwd })
 
         return
     }
@@ -315,7 +320,7 @@ async function startServer($: EngineInterface, env: Environment): Promise<void> 
     const command = `Start-Process -WindowStyle Hidden -FilePath node -ArgumentList '"${script}"'`
 
     await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command], {
-        cwd: env.host === 'wsl' ? '/mnt/c' : undefined,
+        cwd,
         timeoutMs: 15_000,
     })
 }

@@ -30,6 +30,7 @@ function fakeHost(
     const requests: Request[] = []
     const commands: (readonly string[])[] = []
     const tools: { name: string; isDeferred?: boolean }[] = []
+    const folders: (string | undefined)[] = []
     let isUp = options.isUp ?? true
     let startedRoot: string | undefined
     let unseen = 2
@@ -74,6 +75,7 @@ function fakeHost(
         }
 
         commands.push(e.argv)
+        folders.push(e.init?.cwd)
         isUp = true
         // A board reports the plugin folder it was started from.
         startedRoot = e.argv.at(-1)?.match(/"(.+)\\server\\server\.mjs"/)?.[1] ?? startedRoot
@@ -130,6 +132,7 @@ function fakeHost(
         },
         prompts,
         commands,
+        folders,
         tools,
         posts: (path: string) => requests.filter(one => one.body !== undefined && one.url.endsWith(path)),
     }
@@ -219,6 +222,8 @@ describe('show', () => {
         expect(host.commands[0]?.[0]).toBe('powershell.exe')
         expect(host.commands[0]?.at(-1)).toContain('Start-Process')
         expect(host.commands[0]?.at(-1)).toContain('server\\server.mjs')
+        // Not the session's folder: the board would keep it busy for as long as it runs.
+        expect(host.folders[0]).toBe('C:\\Users\\me')
     })
 
     test('replaces a board that runs from another copy of the plugin', async ($, on) => {
